@@ -30,6 +30,7 @@ import org.geysermc.mcprotocollib.protocol.packet.ingame.serverbound.player.Serv
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import static com.github.rfresh2.EventConsumer.of;
 import static com.zenith.Globals.*;
 import static tyler.discjockey.DiscJockeyPlugin.LOG;
@@ -51,7 +52,7 @@ public class DiscJockeyModule extends Module {
     private long lastPlaybackTickAt = -1L;
 
     // The thread executing the tickPlayback method
-    private Thread playbackThread = null;
+    private volatile Thread playbackThread = null;
     public long playbackLoopDelay = 5;
     // Just for external debugging purposes
     public HashMap<Block, Integer> missingInstrumentBlocks = new HashMap<>();
@@ -61,6 +62,9 @@ public class DiscJockeyModule extends Module {
     private int tuneInitialUntunedBlocks = -1;
     private HashMap<BlockPos, Pair<Integer, Long>> notePredictions = new HashMap<>();
     private boolean tempPaused = false;
+    // Auto-paused because the player moved out of reach of the note blocks (pearl load, teleport, ...)
+    // Playback position is kept so the song continues from the same tick when the player returns.
+    private volatile boolean movementPaused = false;
     private boolean inQueue = false; // 2b2t connection queue flag (kept as-is)
     private int ticksUntillJump = 0;
     // add fields near other state fields
@@ -72,6 +76,7 @@ public class DiscJockeyModule extends Module {
     // =========================
     private final ArrayDeque<Song> queue = new ArrayDeque<>();
     private boolean repeatQueue = false; // optional: when true, finished songs are re-appended to the end
+    private final AtomicInteger fallbackSeqId = new AtomicInteger(0);
 
     @Override
     public boolean enabledSetting() {
@@ -146,6 +151,8 @@ public class DiscJockeyModule extends Module {
                 }catch (Exception ex) {
                     ex.printStackTrace();
                 }
+                // The thread may have been stopped/replaced while sleeping; never tick from a stale thread
+                if (ownThread != this.playbackThread) break;
                 tickPlayback();
             }
         }, "DiscJockey-Playback");
@@ -162,13 +169,17 @@ public class DiscJockeyModule extends Module {
         clearQueue(); // optional: clear queue when module disabled
     }
 
-    public boolean pause() {
+    public synchronized boolean pause() {
         stopPlaybackThread();
         running = false;
+        // An explicit/temporary pause cancels any pending auto-resume after movement
+        movementPaused = false;
+        // Don't count the time spent paused as song time when playback continues
+        lastPlaybackTickAt = -1L;
         return true;
     }
 
-    public boolean resume() {
+    public synchronized boolean resume() {
         if (running) {
             LOG.warn("DiscJockeyModule is already running, cannot resume");
             return false;
@@ -180,6 +191,36 @@ public class DiscJockeyModule extends Module {
         startPlaybackThread();
         running = true;
         tempPaused = false;
+        movementPaused = false;
+        lastPlaybackTickAt = -1L; // first tick after resume adds only a single normal tick, not the paused time
+        return true;
+    }
+
+    /**
+     * Pause playback because the player moved out of reach of the note blocks (pearl load, teleport, ...).
+     * Unlike {@link #stop()}, song/index/tick/note block mapping/tuning state are all kept, so playback
+     * continues from the exact same position once the player is back within reach of the note blocks.
+     */
+    public synchronized void pauseForMovement(String reason) {
+        if (movementPaused) return;
+        movementPaused = true;
+        stopPlaybackThread();
+        running = false;
+        lastPlaybackTickAt = -1L;
+        LOG.info("Playback paused ({}). Keeping song position at tick {} (note {}); it will resume automatically when back at the note blocks.",
+                reason, Math.round(tick), index);
+    }
+
+    /** True if every mapped note block is currently within interaction range (i.e. the player is back at the note blocks). */
+    private boolean allNoteBlocksReachable() {
+        HashMap<NoteBlockInstrument, HashMap<Byte, BlockPos>> blocks = noteBlocks;
+        if (blocks == null) return false;
+        for (HashMap<Byte, BlockPos> positions : blocks.values()) {
+            if (positions == null) continue;
+            for (BlockPos pos : positions.values()) {
+                if (pos != null && !canInteractWithBlock(pos, PLUGIN_CONFIG.discJockey.range)) return false;
+            }
+        }
         return true;
     }
 
@@ -295,6 +336,9 @@ public class DiscJockeyModule extends Module {
         tuneInitialUntunedBlocks = -1;
         lastPlaybackTickAt = -1L;
         tuningVerifyPending = false;
+        tuningVerifyAt = 0L;
+        tempPaused = false;
+        movementPaused = false;
     }
 
     public synchronized void tickPlayback() {
@@ -315,16 +359,16 @@ public class DiscJockeyModule extends Module {
                         index++;
                         continue;
                     }
-                    if (!canInteractWithBlock(blockPos, 5.5)) {
-                        stop();
-                        LOG.error("Too far to reach {}", blockPos);
+                    if (!canInteractWithBlock(blockPos, PLUGIN_CONFIG.discJockey.range)) {
+                        // Moved away (pearl load, teleport, ...): pause instead of stopping so we can resume from here
+                        pauseForMovement("note block at " + blockPos + " is out of reach");
                         return;
                     }
 
                     Proxy.getInstance().getClient().getChannel().write(
                             new ServerboundPlayerActionPacket(PlayerAction.START_DESTROY_BLOCK,
                                     blockPos.x(), blockPos.y(), blockPos.z(),
-                                    Direction.UP, CACHE.getPlayerCache().getSeqId().incrementAndGet()));
+                                    Direction.UP, fallbackSeqId.incrementAndGet()));
 
                     if (PLUGIN_CONFIG.discJockey.rotateToBlock) {
                         var rotation = RotationHelper.shortestRotationTo(blockPos.x(), blockPos.y(), blockPos.z());
@@ -372,7 +416,20 @@ public class DiscJockeyModule extends Module {
             tempPaused = true;
             pause();
             return;
-        } else if (song != null && !running && tempPaused) {
+        }
+
+        // Player moved away while a song was active (pearl load, teleport, ...):
+        // stay paused and continue from the same position once back within reach of the note blocks.
+        if (song != null && movementPaused) {
+            if (allNoteBlocksReachable()) {
+                LOG.info("Back within reach of the note blocks - resuming '{}' from tick {} (note {})",
+                        song.displayName, Math.round(tick), index);
+                resume();
+            }
+            return;
+        }
+
+        if (song != null && !running && tempPaused) {
             resume();
         }
 
@@ -402,11 +459,18 @@ public class DiscJockeyModule extends Module {
                 hotbarSlot++;
             }
             LOG.error("Unable to find empty hotbar slot, throwing out held item");
-            sendClientPacket(new ServerboundPlayerActionPacket(PlayerAction.DROP_ALL_ITEMS, 0, 0, 0, Direction.DOWN, CACHE.getPlayerCache().getSeqId().incrementAndGet()));
+            sendClientPacket(new ServerboundPlayerActionPacket(PlayerAction.DROP_ALL_ITEMS, 0, 0, 0, Direction.DOWN, fallbackSeqId.incrementAndGet()));
             return;
         }
 
         if (song == null || !running) return;
+
+        // Left the area where all mapped note blocks are reachable (e.g. pearl load moved the player):
+        // freeze the song here instead of letting it stop, so it can resume from the same point on return.
+        if (noteBlocks != null && !allNoteBlocksReachable()) {
+            pauseForMovement("player moved out of reach of the note blocks");
+            return;
+        }
 
         // in handleBotTick(ClientBotTick event), where outdated predictions are cleared
         // FIX: store real expiry timestamps and clear accordingly
@@ -432,7 +496,7 @@ public class DiscJockeyModule extends Module {
                             BlockPos offset = playerPos.add(x, y, z);
                             if (!World.isChunkLoadedBlockPos(offset.x(), offset.z())) return;
 
-                            if (!canInteractWithBlock(offset, 5.5)) continue;
+                            if (!canInteractWithBlock(offset, PLUGIN_CONFIG.discJockey.range)) continue;
 
                             Block block = World.getBlock(offset);
 
@@ -602,9 +666,8 @@ public class DiscJockeyModule extends Module {
                 if (assumedNote == note.note()) {
                     fullyTunedBlocks++;
                 } else {
-                    if (!canInteractWithBlock(blockPos, 5.5)) {
-                        stop();
-                        LOG.error("Too far to interact with noteblock at " + blockPos);
+                    if (!canInteractWithBlock(blockPos, PLUGIN_CONFIG.discJockey.range)) {
+                        pauseForMovement("note block at " + blockPos + " is out of reach");
                         return;
                     }
                     untunedNotes.put(blockPos, assumedNote);
@@ -668,7 +731,7 @@ public class DiscJockeyModule extends Module {
                 Proxy.getInstance().getClient().getChannel().writeAndFlush(new ServerboundUseItemOnPacket(
                         blockPos.x(), blockPos.y(), blockPos.z(),
                         Direction.UP, Hand.MAIN_HAND, 0.5f, 0.5f, 0.5f,
-                        false, false, CACHE.getPlayerCache().getSeqId().incrementAndGet()
+                        false, false, fallbackSeqId.incrementAndGet()
                 ));
 
                 lastInteractAt = System.currentTimeMillis();

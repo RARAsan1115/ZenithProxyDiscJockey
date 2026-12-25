@@ -29,6 +29,7 @@ public class DiscJockeyCommand extends com.zenith.command.api.Command {
                 .usageLines(
                         "on/off",
                         "playbackSpeed <value>",
+                        "range <value>",
                         "loopSong <true/false>",
                         "shuffle <true/false>",
                         "rotateToBlock <true/false>",
@@ -51,6 +52,17 @@ public class DiscJockeyCommand extends com.zenith.command.api.Command {
         Command<CommandContext> execPlaybackSpeed = c -> {
             PLUGIN_CONFIG.discJockey.playbackSpeed = c.getArgument("value", Float.class);
             c.getSource().getEmbed().title("Playback speed set to " + PLUGIN_CONFIG.discJockey.playbackSpeed);
+            return 1;
+        };
+
+        Command<CommandContext> execRange = c -> {
+            float value = c.getArgument("value", Float.class);
+            if (Float.isNaN(value) || Float.isInfinite(value) || value <= 0f) {
+                c.getSource().getEmbed().title("Range must be a number greater than 0");
+                return 1;
+            }
+            PLUGIN_CONFIG.discJockey.range = value;
+            c.getSource().getEmbed().title("Range set to " + PLUGIN_CONFIG.discJockey.range);
             return 1;
         };
 
@@ -99,6 +111,9 @@ public class DiscJockeyCommand extends com.zenith.command.api.Command {
                 .then(LiteralArgumentBuilder.<CommandContext>literal("playbackSpeed")
                         .then(RequiredArgumentBuilder.<CommandContext, Float>argument("value", floatArg()).executes(execPlaybackSpeed)))
 
+                .then(LiteralArgumentBuilder.<CommandContext>literal("range")
+                        .then(RequiredArgumentBuilder.<CommandContext, Float>argument("value", floatArg()).executes(execRange)))
+
                 .then(LiteralArgumentBuilder.<CommandContext>literal("loopSong")
                         .then(RequiredArgumentBuilder.<CommandContext, Boolean>argument("value", toggle()).executes(execLoopSong)))
 
@@ -121,6 +136,7 @@ public class DiscJockeyCommand extends com.zenith.command.api.Command {
                 .addField("Enabled", toggleStr(PLUGIN_CONFIG.discJockey.enabled))
                 .addField("Songs Loaded", String.valueOf(SongLoader.SONGS.size()))
                 .addField("Playback Speed", String.valueOf(PLUGIN_CONFIG.discJockey.playbackSpeed))
+                .addField("Range", String.valueOf(PLUGIN_CONFIG.discJockey.range))
                 .addField("Loop Song", toggleStr(PLUGIN_CONFIG.discJockey.loopSong))
                 .addField("Shuffle", toggleStr(PLUGIN_CONFIG.discJockey.shuffle))
                 .addField("Rotate To Block", toggleStr(PLUGIN_CONFIG.discJockey.rotateToBlock))

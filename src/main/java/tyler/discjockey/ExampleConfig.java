@@ -6,6 +6,7 @@ public class ExampleConfig {
     public static class DiscJockeyConfig {
         public boolean enabled = true;
         public float playbackSpeed = 1.0f;
+        public float range = 5.5f;
         public boolean loopSong = false;
         public boolean shuffle = false;
         public boolean rotateToBlock = true;
